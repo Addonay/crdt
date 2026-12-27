@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>crdt: three editors, one hand-written CRDT</title>
+    <meta name="description" content="A collaborative text editor on a sequence CRDT written from scratch, with simulated peers, a network delay slider and a view of how conflicting edits merge." />
+  </head>
+  <body>
+    <main>
+      <header class="top">
+        <div>
+          <h1>Three editors, one hand-written CRDT</h1>
+          <p class="lede">Each editor is a separate replica running in its own Web Worker. They only talk through the pretend network below, so you can slow it down, cut peers off, and watch conflicting edits merge.</p>
+        </div>
+        <div id="badge" data-state="sync">Starting…</div>
+      </header>
+
+      <section class="controls">
+        <label>Network delay <input id="delay" type="range" min="0" max="3000" step="50" value="400" /> <output id="delay-out"></output></label>
+        <label>Jitter <input id="jitter" type="range" min="0" max="100" step="5" value="50" /> <output id="jitter-out"></output></label>
+        <button id="conflict" class="primary">Stage a conflict</button>
+        <button id="monkey" title="All three peers type and delete at random">Random typing</button>
+        <button id="reset">Reset</button>
+      </section>
+
+      <svg id="net" aria-label="Packets travelling between the peers"></svg>
+      <div id="editors"></div>
+
+      <section class="inspector">
+        <div class="inspector-head">
+          <h2>Inside one replica</h2>
+          <div id="inspect-tabs" class="tabs"></div>
+          <label class="check"><input id="show-deleted" type="checkbox" checked /> show deleted characters</label>
+        </div>
+        <div class="inspector-body">
+          <div>
+            <p class="hint">Every character, in the replica's order, coloured by who typed it. Hover one to see its id and the two neighbours it was attached to when it was typed. Deleted characters stay as tombstones so later edits can still find their place.</p>
+            <div id="sequence"></div>
+            <p id="seq-summary" class="hint"></p>
+          </div>
+          <div>
+            <h3>How concurrent inserts found their place</h3>
+            <ul id="traces"></ul>
+          </div>
+        </div>
+      </section>
+      <footer class="foot">
+        Ordering rule: YATA-style left/right origins with the tie-break that makes it match FugueMax, so two people typing at the same spot never get interleaved.
+        Source and fuzz tests on GitHub.
+      </footer>
+    </main>
+    <div id="tip" hidden></div>
+    <script type="module" src="/src/app/main.ts"></script>
+  </body>
+</html>

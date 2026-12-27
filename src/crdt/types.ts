@@ -18,8 +18,12 @@ export interface InsertOp {
   readonly originRight: Id | null
 }
 
-/** One contiguous span of ids: `[agent, seq, len]`. */
-export type Span = readonly [agent: Agent, seq: number, len: number]
+/**
+ * One contiguous span of ids: `[agent, seq, len]`. A fourth element `true`
+ * means the span was deleted from its end backwards (a run of backspaces),
+ * which matters only when a delete op is cut in two by `sliceOp`.
+ */
+export type Span = readonly [agent: Agent, seq: number, len: number, backwards?: boolean]
 
 /**
  * Delete characters by id. A delete consumes `len` sequence numbers of its own,

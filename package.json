@@ -12,10 +12,13 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "fuzz": "FUZZ_RUNS=5000 vitest run test/fuzz.test.ts",
-    "bench": "node --expose-gc --import tsx bench/bench.ts"
+    "bench": "node --expose-gc --import tsx bench/bench.ts",
+    "e2e": "node scripts/e2e.mjs",
+    "record-demo": "node scripts/record-demo.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "playwright": "^1.63.0",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2",
     "vite": "^8.4.6",

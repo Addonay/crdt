@@ -74,7 +74,23 @@ function runHistory(seed: number) {
       const k = r.int(peerCount)
       const p = peers[k]
       let op: Op | null
-      if (p.doc.length > 0 && r.chance(0.35)) {
+      if (p.doc.length > 2 && r.chance(0.15)) {
+        // A burst of single-key deletes: backspace (backwards) or the delete key (forwards).
+        // These merge into one op in the history, which sliceOp must cut correctly.
+        const back = r.chance(0.5)
+        let pos = r.int(p.doc.length)
+        const keys = 1 + r.int(5)
+        const burst: Op[] = []
+        for (let k = 0; k < keys && p.doc.length > 0; k++) {
+          if (back && pos === 0) break
+          if (!back && pos >= p.doc.length) break
+          if (back) pos--
+          burst.push(p.doc.delete(pos, 1)!)
+          p.mirror = p.mirror.slice(0, pos) + p.mirror.slice(pos + 1)
+        }
+        for (const o of burst) for (let to = 0; to < peerCount; to++) if (to !== k && !r.chance(0.05)) inflight.push({ to, op: o })
+        op = null
+      } else if (p.doc.length > 0 && r.chance(0.35)) {
         const pos = r.int(p.doc.length)
         const len = 1 + r.int(Math.min(p.doc.length - pos, 8))
         op = p.doc.delete(pos, len)

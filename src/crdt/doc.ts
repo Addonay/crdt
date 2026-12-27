@@ -82,6 +82,8 @@ export interface DocOptions {
 export class Doc {
   readonly agent: Agent
   private blocks: Block[] = []
+  // For each agent, the item holding each of its sequence numbers: bySeq[seq].
+  // One slot per character is cheap, and makes id lookups O(1).
   private byAgent = new Map<Agent, Item[]>()
   private vv = new Map<Agent, number>()
   private log = new Map<Agent, Op[]>()
@@ -89,6 +91,11 @@ export class Doc {
   private tracer?: (event: TraceEvent) => void
   private _length = 0
   private maxBlock: number
+  // Cursor cache: `cacheStart` is the number of visible characters in
+  // blocks[0 .. cacheBlock). Edits are usually near the previous one, so
+  // position lookups walk from here instead of from the start.
+  private cacheBlock = 0
+  private cacheStart = 0
 
   constructor(agent: Agent, options: DocOptions = {}) {
     if (agent.length === 0) throw new Error('agent must be a non-empty string')
@@ -300,18 +307,15 @@ export class Doc {
   }
 
   private findItem(agent: Agent, seq: number): Item {
-    const list = this.byAgent.get(agent)
-    if (!list) throw new Error(`unknown agent ${agent}`)
-    let lo = 0
-    let hi = list.length - 1
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1
-      if (list[mid].seq <= seq) lo = mid
-      else hi = mid - 1
-    }
-    const it = list[lo]
-    if (!it || seq < it.seq || seq >= it.seq + it.len) throw new Error(`unknown id ${agent}:${seq}`)
+    const it = this.byAgent.get(agent)?.[seq]
+    if (!it) throw new Error(`unknown id ${agent}:${seq}`)
     return it
+  }
+
+  private index(it: Item, from = it.seq, to = it.seq + it.len): void {
+    let slots = this.byAgent.get(it.agent)
+    if (!slots) this.byAgent.set(it.agent, (slots = []))
+    for (let s = from; s < to; s++) slots[s] = it
   }
 
   private posOf(id: Id): Pos {
@@ -343,28 +347,40 @@ export class Doc {
     return next ? [next.agent, next.seq] : null
   }
 
+  /** Move the cursor cache to block `b`. */
+  private seekBlock(b: number): number {
+    while (this.cacheBlock < b) this.cacheStart += this.blocks[this.cacheBlock++].visible
+    while (this.cacheBlock > b) this.cacheStart -= this.blocks[--this.cacheBlock].visible
+    return this.cacheStart
+  }
+
+  /** Change a block's visible count, keeping the cursor cache right. */
+  private addVisible(block: Block, delta: number): void {
+    block.visible += delta
+    if (block.index < this.cacheBlock) this.cacheStart += delta
+  }
+
   /** Raw position of the visible character at index `n`. */
   private visibleCharPos(n: number): Pos {
-    for (let b = 0; b < this.blocks.length; b++) {
-      const block = this.blocks[b]
-      if (n >= block.visible) {
-        n -= block.visible
-        continue
-      }
-      for (let i = 0; i < block.items.length; i++) {
-        const v = block.items[i].visibleLen
-        if (n < v) return { b, i, o: n }
-        n -= v
-      }
+    if (n < 0 || n >= this._length) throw new RangeError('visible index out of range')
+    let b = this.cacheBlock < this.blocks.length ? this.cacheBlock : this.blocks.length - 1
+    let start = this.seekBlock(b)
+    while (n < start) start = this.seekBlock(--b)
+    while (n >= start + this.blocks[b].visible) start = this.seekBlock(++b)
+    n -= start
+    const items = this.blocks[b].items
+    for (let i = 0; i < items.length; i++) {
+      const v = items[i].visibleLen
+      if (n < v) return { b, i, o: n }
+      n -= v
     }
-    throw new RangeError('visible index out of range')
+    throw new Error('block visible count is out of date')
   }
 
   /** Number of visible characters before raw position `p`. */
   private visibleBefore(p: Pos): number {
     if (p === END) return this._length
-    let n = 0
-    for (let b = 0; b < p.b; b++) n += this.blocks[b].visible
+    let n = this.seekBlock(p.b)
     const items = this.blocks[p.b].items
     for (let i = 0; i < p.i; i++) n += items[i].visibleLen
     if (p.o > 0 && !items[p.i].deleted) n += p.o
@@ -471,7 +487,7 @@ export class Doc {
       i = dest.i
       if (dest.o > 0) {
         // Splitting can split the block too, so re-read where the new half landed.
-        const r = this.split(this.itemAt(dest), dest.o)
+        const { right: r } = this.split(this.itemAt(dest), dest.o)
         b = r.block.index
         i = r.block.items.indexOf(r)
       } else if (i === 0 && b > 0) {
@@ -493,44 +509,44 @@ export class Doc {
       sameId(op.originRight, prev.originRight)
     ) {
       prev.content += op.content
-      block.visible += op.content.length
+      this.addVisible(block, op.content.length)
+      this.index(prev, op.seq, op.seq + op.content.length)
       return
     }
 
     const item = new Item(op.agent, op.seq, op.content, op.originLeft, op.originRight, false, block)
     block.items.splice(i, 0, item)
-    block.visible += item.len
-    let list = this.byAgent.get(op.agent)
-    if (!list) this.byAgent.set(op.agent, (list = []))
-    list.push(item) // newest seq for this agent, so it goes last
+    this.addVisible(block, item.len)
+    this.index(item)
     if (block.items.length > this.maxBlock) this.splitBlock(b)
   }
 
-  /** Split `it` at offset `o`; returns the new right-hand item. */
-  private split(it: Item, o: number): Item {
+  /**
+   * Split `it` at offset `o` into two adjacent items. Whichever half is
+   * shorter becomes the new object, so only its slots in the id index move.
+   */
+  private split(it: Item, o: number): { left: Item; right: Item } {
     const block = it.block
-    const right = new Item(
-      it.agent,
-      it.seq + o,
-      it.content.slice(o),
-      [it.agent, it.seq + o - 1],
-      it.originRight,
-      it.deleted,
-      block,
-    )
-    it.content = it.content.slice(0, o)
-    block.items.splice(block.items.indexOf(it) + 1, 0, right)
-    const list = this.byAgent.get(it.agent)!
-    let lo = 0
-    let hi = list.length - 1
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1
-      if (list[mid].seq <= it.seq) lo = mid
-      else hi = mid - 1
+    const at = block.items.indexOf(it)
+    let left: Item
+    let right: Item
+    if (o <= it.len - o) {
+      left = new Item(it.agent, it.seq, it.content.slice(0, o), it.originLeft, it.originRight, it.deleted, block)
+      right = it
+      right.seq += o
+      right.content = it.content.slice(o)
+      right.originLeft = [it.agent, right.seq - 1]
+      block.items.splice(at, 0, left)
+      this.index(left)
+    } else {
+      left = it
+      right = new Item(it.agent, it.seq + o, it.content.slice(o), [it.agent, it.seq + o - 1], it.originRight, it.deleted, block)
+      left.content = it.content.slice(0, o)
+      block.items.splice(at + 1, 0, right)
+      this.index(right)
     }
-    list.splice(lo + 1, 0, right)
     if (block.items.length > this.maxBlock) this.splitBlock(block.index)
-    return right
+    return { left, right }
   }
 
   private splitBlock(b: number): void {
@@ -545,6 +561,8 @@ export class Doc {
     block.visible -= fresh.visible
     this.blocks.splice(b + 1, 0, fresh)
     for (let k = b + 2; k < this.blocks.length; k++) this.blocks[k].index = k
+    // Blocks after b moved up one; the prefix before them is unchanged.
+    if (this.cacheBlock > b) this.cacheBlock++
   }
 
   private applyDelete(op: DeleteOp): Patch[] {
@@ -560,12 +578,12 @@ export class Doc {
           n -= skip
           continue
         }
-        if (off > 0) it = this.split(it, off)
-        if (n < it.len) this.split(it, n)
+        if (off > 0) it = this.split(it, off).right
+        if (n < it.len) it = this.split(it, n).left
         const take = it.len
         const pos = this.visibleBefore({ b: it.block.index, i: it.block.items.indexOf(it), o: 0 })
         it.deleted = true
-        it.block.visible -= take
+        this.addVisible(it.block, -take)
         this._length -= take
         patches.push({ type: 'delete', pos, len: take })
         seq += take
@@ -590,12 +608,13 @@ export function sliceOp(op: Op, offset: number): Op {
     }
   const targets: Span[] = []
   let skip = offset
-  for (const [a, s, n] of op.targets) {
+  for (const [a, s, n, back] of op.targets) {
     if (skip >= n) {
       skip -= n
       continue
     }
-    targets.push([a, s + skip, n - skip])
+    // A backwards span spends its seqs from the top down, so cutting it keeps the bottom.
+    targets.push(back ? [a, s, n - skip, true] : [a, s + skip, n - skip])
     skip = 0
   }
   return { ...op, seq: op.seq + offset, len: op.len - offset, targets }
@@ -614,13 +633,19 @@ export function mergeOps(a: Op, b: Op): Op | null {
     return { ...a, content: a.content + b.content }
   }
   if (a.type === 'del' && b.type === 'del') {
-    // Targets stay in sequence-number order (the k-th deleted character is
-    // the op's k-th seq), so sliceOp can cut a merged delete anywhere. That
-    // means only forward-adjacent spans can be joined.
-    const targets = [...a.targets]
+    // The k-th seq of a delete op names its k-th deleted character, so
+    // sliceOp can cut a merged delete anywhere. Forward runs (the delete key)
+    // join as usual; backward runs (backspace) join into a span marked
+    // `backwards`, whose seqs count down from its end.
+    const targets: Span[] = [...a.targets]
     for (const t of b.targets) {
       const prev = targets[targets.length - 1]
-      if (prev && prev[0] === t[0] && prev[1] + prev[2] === t[1]) targets[targets.length - 1] = [t[0], prev[1], prev[2] + t[2]]
+      const fwd = (x: Span) => !x[3] || x[2] === 1
+      const back = (x: Span) => x[3] === true || x[2] === 1
+      if (prev && prev[0] === t[0] && prev[1] + prev[2] === t[1] && fwd(prev) && fwd(t))
+        targets[targets.length - 1] = [t[0], prev[1], prev[2] + t[2]]
+      else if (prev && prev[0] === t[0] && t[1] + t[2] === prev[1] && back(prev) && back(t))
+        targets[targets.length - 1] = [t[0], t[1], prev[2] + t[2], true]
       else targets.push(t)
     }
     return { ...a, len: a.len + b.len, targets }
