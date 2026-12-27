@@ -10,7 +10,7 @@ Three editors sit side by side in one tab. Each one is a separate replica runnin
 
 ## What's in it
 
-- **The CRDT** (`src/crdt`, ~600 lines, no dependencies). Insert and delete by id, merge in any order, buffer ops whose causes haven't arrived, sync by version vector.
+- **The CRDT** (`src/crdt`, about 700 lines, no dependencies). Insert and delete by id, merge in any order, buffer ops whose causes haven't arrived, sync by version vector.
 - **The demo** (`src/app`). CodeMirror editors, a replica per Web Worker, a simulated network with delay, jitter and per-peer offline switches, packets drawn in flight, a "stage a conflict" button and a random-typing mode.
 - **A merge inspector.** Every character a replica holds, in its order, coloured by author, with deleted characters kept as tombstones. Hover a character to see its id and the two neighbours it was attached to. Beside it, a plain-English trace of how each concurrent insert found its place.
 - **Tests that try hard to break it.** A seeded fuzzer that runs thousands of random multi-peer histories with reordered, duplicated and dropped messages and checks that every copy converges, cross-checked against a naive reference implementation. Plus a simulation of the whole editor ⇄ worker ⇄ network loop, and a browser end-to-end run.
