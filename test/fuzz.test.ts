@@ -137,7 +137,7 @@ describe('convergence fuzz', () => {
       try {
         totalOps += runHistory(seed).ops
       } catch (e) {
-        throw new Error(`fuzz seed ${seed} failed (replay with FUZZ_SEED=${seed} FUZZ_RUNS=1): ${(e as Error).message}`)
+        throw new Error(`fuzz seed ${seed} failed (replay with FUZZ_SEED=${seed} FUZZ_RUNS=1): ${(e as Error).message}\n${(e as Error).stack}`)
       }
     }
     expect(totalOps).toBeGreaterThan(RUNS)

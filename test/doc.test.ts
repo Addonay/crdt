@@ -134,6 +134,22 @@ describe('merging', () => {
     expect(new Set([a.getText(), b.getText(), c.getText()]).size).toBe(1)
   })
 
+  it('sends only the missing part of a merged op to a replica that has the rest', () => {
+    const a = new Doc('a')
+    const b = new Doc('b')
+    a.insert(0, 'abcdef')
+    b.applyRemote(a.allOps())
+    const first = a.delete(5, 1)! // backspace from the end, one key at a time
+    a.delete(4, 1)
+    a.delete(3, 1)
+    a.insert(3, 'X')
+    a.insert(4, 'Y')
+    expect(a.allOps().length).toBe(3) // the backspaces and the typing each collapsed into one op
+    b.applyRemote([first])
+    b.applyRemote(a.opsSince(b.version()))
+    expect(b.getText()).toBe('abcXY')
+  })
+
   it('explains how a conflicting insert found its place', () => {
     const steps: string[][] = []
     const a = new Doc('alice', { tracer: (e) => steps.push([...e.steps]) })

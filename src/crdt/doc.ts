@@ -204,27 +204,35 @@ export class Doc {
    */
   applyRemote(ops: readonly Op[]): Patch[] {
     const patches: Patch[] = []
-    for (const op of ops) {
-      if (op.seq < (this.vv.get(op.agent) ?? 0)) continue // already have it
-      this.pending.push(op)
+    for (const incoming of ops) {
+      const op = this.trimKnown(incoming)
+      if (op === null) continue // already have it
+      if (this.isReady(op)) patches.push(...this.applyOne(op, true))
+      else this.pending.push(op)
     }
-    let progress = true
-    while (progress && this.pending.length > 0) {
+    // Retry buffered ops until a full pass makes no progress.
+    let progress = this.pending.length > 0
+    while (progress) {
       progress = false
-      for (let k = 0; k < this.pending.length; k++) {
-        const op = this.pending[k]
-        const have = this.vv.get(op.agent) ?? 0
-        if (op.seq < have) {
-          this.pending.splice(k--, 1) // duplicate that arrived while buffered
-          progress = true
-        } else if (this.isReady(op)) {
-          this.pending.splice(k--, 1)
+      const waiting: Op[] = []
+      for (const buffered of this.pending) {
+        const op = this.trimKnown(buffered)
+        if (op === null) progress = true
+        else if (this.isReady(op)) {
           patches.push(...this.applyOne(op, true))
           progress = true
-        }
+        } else waiting.push(op)
       }
+      this.pending = waiting
     }
     return patches
+  }
+
+  /** Drop the part of `op` this replica already has, or return null if it has all of it. */
+  private trimKnown(op: Op): Op | null {
+    const have = this.vv.get(op.agent) ?? 0
+    if (op.seq + opLength(op) <= have) return null
+    return op.seq < have ? sliceOp(op, have - op.seq) : op
   }
 
   /** Every op this replica has that a replica at version `vv` is missing. */
@@ -240,7 +248,8 @@ export class Doc {
         if (ops[mid].seq + opLength(ops[mid]) <= have) lo = mid + 1
         else hi = mid
       }
-      for (let k = lo; k < ops.length; k++) out.push(ops[k])
+      for (let k = lo; k < ops.length; k++)
+        out.push(ops[k].seq < have ? sliceOp(ops[k], have - ops[k].seq) : ops[k])
     }
     return out
   }
@@ -284,7 +293,9 @@ export class Doc {
     this.vv.set(op.agent, op.seq + opLength(op))
     let list = this.log.get(op.agent)
     if (!list) this.log.set(op.agent, (list = []))
-    list.push(op)
+    const merged = list.length > 0 ? mergeOps(list[list.length - 1], op) : null
+    if (merged) list[list.length - 1] = merged
+    else list.push(op)
     return patches
   }
 
@@ -566,3 +577,53 @@ export class Doc {
 }
 
 export { fmtId }
+
+/** The part of `op` from its `offset`-th sequence number on. */
+export function sliceOp(op: Op, offset: number): Op {
+  if (offset <= 0) return op
+  if (op.type === 'ins')
+    return {
+      ...op,
+      seq: op.seq + offset,
+      content: op.content.slice(offset),
+      originLeft: [op.agent, op.seq + offset - 1],
+    }
+  const targets: Span[] = []
+  let skip = offset
+  for (const [a, s, n] of op.targets) {
+    if (skip >= n) {
+      skip -= n
+      continue
+    }
+    targets.push([a, s + skip, n - skip])
+    skip = 0
+  }
+  return { ...op, seq: op.seq + offset, len: op.len - offset, targets }
+}
+
+/**
+ * Combine two consecutive ops from the same agent into one, if the result
+ * means exactly the same thing. Keeps the history small: a typed sentence is
+ * one insert, a held-down backspace is one delete.
+ */
+export function mergeOps(a: Op, b: Op): Op | null {
+  if (a.agent !== b.agent || a.seq + opLength(a) !== b.seq) return null
+  if (a.type === 'ins' && b.type === 'ins') {
+    const last: Id = [a.agent, a.seq + a.content.length - 1]
+    if (!sameId(b.originLeft, last) || !sameId(b.originRight, a.originRight)) return null
+    return { ...a, content: a.content + b.content }
+  }
+  if (a.type === 'del' && b.type === 'del') {
+    // Targets stay in sequence-number order (the k-th deleted character is
+    // the op's k-th seq), so sliceOp can cut a merged delete anywhere. That
+    // means only forward-adjacent spans can be joined.
+    const targets = [...a.targets]
+    for (const t of b.targets) {
+      const prev = targets[targets.length - 1]
+      if (prev && prev[0] === t[0] && prev[1] + prev[2] === t[1]) targets[targets.length - 1] = [t[0], prev[1], prev[2] + t[2]]
+      else targets.push(t)
+    }
+    return { ...a, len: a.len + b.len, targets }
+  }
+  return null
+}
