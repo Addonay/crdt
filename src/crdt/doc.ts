@@ -1,0 +1,568 @@
+import {
+  type Agent,
+  type DeleteOp,
+  type Id,
+  type InsertOp,
+  type ItemView,
+  type Op,
+  type Patch,
+  type Span,
+  type TraceEvent,
+  type VersionVector,
+  fmtId,
+  opLength,
+} from './types'
+
+/**
+ * A run of characters typed one after another by the same agent.
+ *
+ * Every character in a run shares `originRight`. Character 0 has `originLeft`;
+ * character k > 0 has the character before it in the run as its left origin.
+ * Splitting a run therefore never changes any character's origins, which is
+ * what lets us store runs instead of single characters.
+ */
+class Item {
+  constructor(
+    public agent: Agent,
+    public seq: number,
+    public content: string,
+    public originLeft: Id | null,
+    public originRight: Id | null,
+    public deleted: boolean,
+    public block: Block,
+  ) {}
+
+  get len(): number {
+    return this.content.length
+  }
+
+  get visibleLen(): number {
+    return this.deleted ? 0 : this.content.length
+  }
+}
+
+/** The document is a list of blocks, each holding a slice of the item sequence. */
+class Block {
+  items: Item[] = []
+  visible = 0
+  constructor(public index: number) {}
+}
+
+/** A character position in the raw sequence (tombstones included): block, item, offset. */
+interface Pos {
+  b: number
+  i: number
+  o: number
+}
+
+const START: Pos = { b: -1, i: 0, o: 0 }
+const END: Pos = { b: Number.POSITIVE_INFINITY, i: 0, o: 0 }
+
+const cmp = (x: Pos, y: Pos): number => x.b - y.b || x.i - y.i || x.o - y.o
+
+
+const sameId = (a: Id | null, b: Id | null): boolean =>
+  a === b || (a !== null && b !== null && a[0] === b[0] && a[1] === b[1])
+
+export interface DocOptions {
+  /** Called with the reasoning behind every insert that had to resolve concurrency. */
+  tracer?: (event: TraceEvent) => void
+  /** Most runs per block before it splits. Small values are only useful for testing. */
+  blockSize?: number
+}
+
+/**
+ * A replicated text document.
+ *
+ * The merge rule is the YATA family's left/right-origin integration with the
+ * tie-break refinement from Joseph Gentle's "YjsMod", which orders concurrent
+ * inserts the same way as FugueMax (Weidner & Kleppmann, 2023): two people
+ * typing at the same spot never get their text interleaved character by character.
+ */
+export class Doc {
+  readonly agent: Agent
+  private blocks: Block[] = []
+  private byAgent = new Map<Agent, Item[]>()
+  private vv = new Map<Agent, number>()
+  private log = new Map<Agent, Op[]>()
+  private pending: Op[] = []
+  private tracer?: (event: TraceEvent) => void
+  private _length = 0
+  private maxBlock: number
+
+  constructor(agent: Agent, options: DocOptions = {}) {
+    if (agent.length === 0) throw new Error('agent must be a non-empty string')
+    this.agent = agent
+    this.tracer = options.tracer
+    this.maxBlock = Math.max(2, options.blockSize ?? 64)
+  }
+
+  setTracer(tracer: ((event: TraceEvent) => void) | undefined): void {
+    this.tracer = tracer
+  }
+
+  /** Number of visible characters. */
+  get length(): number {
+    return this._length
+  }
+
+  /** Number of stored runs, tombstones included. */
+  get itemCount(): number {
+    let n = 0
+    for (const b of this.blocks) n += b.items.length
+    return n
+  }
+
+  /** Ops received before their dependencies, waiting to be applied. */
+  get pendingCount(): number {
+    return this.pending.length
+  }
+
+  getText(): string {
+    const parts: string[] = []
+    for (const b of this.blocks) for (const it of b.items) if (!it.deleted) parts.push(it.content)
+    return parts.join('')
+  }
+
+  version(): VersionVector {
+    return Object.fromEntries(this.vv)
+  }
+
+  // ---------------------------------------------------------------- local edits
+
+  /** Insert `text` before visible position `pos`. Returns the op to send to peers. */
+  insert(pos: number, text: string): InsertOp {
+    if (pos < 0 || pos > this._length) throw new RangeError(`insert position ${pos} out of range`)
+    if (text.length === 0) throw new Error('cannot insert empty text')
+    let originLeft: Id | null = null
+    let originRight: Id | null
+    if (pos === 0) {
+      const first = this.itemAfter(START)
+      originRight = first ? [first.agent, first.seq] : null
+    } else {
+      // Attach to the visible character just before the cursor; the right
+      // origin is whatever raw character (maybe a tombstone) follows it.
+      const p = this.visibleCharPos(pos - 1)
+      const it = this.itemAt(p)
+      originLeft = [it.agent, it.seq + p.o]
+      originRight = this.idAfter(p)
+    }
+    const op: InsertOp = {
+      type: 'ins',
+      agent: this.agent,
+      seq: this.vv.get(this.agent) ?? 0,
+      content: text,
+      originLeft,
+      originRight,
+    }
+    this.applyOne(op, false)
+    return op
+  }
+
+  /** Delete `len` visible characters starting at `pos`. Returns the op, or null if len is 0. */
+  delete(pos: number, len: number): DeleteOp | null {
+    if (len === 0) return null
+    if (pos < 0 || len < 0 || pos + len > this._length)
+      throw new RangeError(`delete range ${pos}+${len} out of range`)
+    const targets: [Agent, number, number][] = []
+    let p = this.visibleCharPos(pos)
+    let remaining = len
+    let { b, i, o } = p
+    while (remaining > 0) {
+      const it = this.blocks[b].items[i]
+      if (!it.deleted) {
+        const take = Math.min(remaining, it.len - o)
+        const last = targets[targets.length - 1]
+        if (last && last[0] === it.agent && last[1] + last[2] === it.seq + o) last[2] += take
+        else targets.push([it.agent, it.seq + o, take])
+        remaining -= take
+      }
+      o = 0
+      i++
+      if (i >= this.blocks[b].items.length) {
+        b++
+        i = 0
+      }
+    }
+    const op: DeleteOp = {
+      type: 'del',
+      agent: this.agent,
+      seq: this.vv.get(this.agent) ?? 0,
+      len,
+      targets,
+    }
+    this.applyOne(op, false)
+    return op
+  }
+
+  // --------------------------------------------------------------- remote edits
+
+  /**
+   * Apply ops from other replicas, in any order and with duplicates. Ops whose
+   * dependencies have not arrived are held back until they do. Returns the
+   * visible changes, in order, so an editor can mirror them.
+   */
+  applyRemote(ops: readonly Op[]): Patch[] {
+    const patches: Patch[] = []
+    for (const op of ops) {
+      if (op.seq < (this.vv.get(op.agent) ?? 0)) continue // already have it
+      this.pending.push(op)
+    }
+    let progress = true
+    while (progress && this.pending.length > 0) {
+      progress = false
+      for (let k = 0; k < this.pending.length; k++) {
+        const op = this.pending[k]
+        const have = this.vv.get(op.agent) ?? 0
+        if (op.seq < have) {
+          this.pending.splice(k--, 1) // duplicate that arrived while buffered
+          progress = true
+        } else if (this.isReady(op)) {
+          this.pending.splice(k--, 1)
+          patches.push(...this.applyOne(op, true))
+          progress = true
+        }
+      }
+    }
+    return patches
+  }
+
+  /** Every op this replica has that a replica at version `vv` is missing. */
+  opsSince(vv: VersionVector): Op[] {
+    const out: Op[] = []
+    for (const [agent, ops] of this.log) {
+      const have = vv[agent] ?? 0
+      // ops are stored in seq order, so binary search for the first missing one
+      let lo = 0
+      let hi = ops.length
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1
+        if (ops[mid].seq + opLength(ops[mid]) <= have) lo = mid + 1
+        else hi = mid
+      }
+      for (let k = lo; k < ops.length; k++) out.push(ops[k])
+    }
+    return out
+  }
+
+  /** Every op this replica has applied. */
+  allOps(): Op[] {
+    return this.opsSince({})
+  }
+
+  /** The stored runs in document order, tombstones included. */
+  snapshot(): ItemView[] {
+    const out: ItemView[] = []
+    for (const b of this.blocks)
+      for (const it of b.items)
+        out.push({
+          agent: it.agent,
+          seq: it.seq,
+          content: it.content,
+          deleted: it.deleted,
+          originLeft: it.originLeft,
+          originRight: it.originRight,
+        })
+    return out
+  }
+
+  // ------------------------------------------------------------------ internals
+
+  private known(id: Id | null): boolean {
+    return id === null || id[1] < (this.vv.get(id[0]) ?? 0)
+  }
+
+  private isReady(op: Op): boolean {
+    if (op.seq !== (this.vv.get(op.agent) ?? 0)) return false
+    if (op.type === 'ins') return this.known(op.originLeft) && this.known(op.originRight)
+    for (const [a, s, n] of op.targets) if (s + n - 1 >= (this.vv.get(a) ?? 0)) return false
+    return true
+  }
+
+  private applyOne(op: Op, remote: boolean): Patch[] {
+    const patches = op.type === 'ins' ? [this.integrate(op, remote)] : this.applyDelete(op)
+    this.vv.set(op.agent, op.seq + opLength(op))
+    let list = this.log.get(op.agent)
+    if (!list) this.log.set(op.agent, (list = []))
+    list.push(op)
+    return patches
+  }
+
+  private findItem(agent: Agent, seq: number): Item {
+    const list = this.byAgent.get(agent)
+    if (!list) throw new Error(`unknown agent ${agent}`)
+    let lo = 0
+    let hi = list.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      if (list[mid].seq <= seq) lo = mid
+      else hi = mid - 1
+    }
+    const it = list[lo]
+    if (!it || seq < it.seq || seq >= it.seq + it.len) throw new Error(`unknown id ${agent}:${seq}`)
+    return it
+  }
+
+  private posOf(id: Id): Pos {
+    const it = this.findItem(id[0], id[1])
+    return { b: it.block.index, i: it.block.items.indexOf(it), o: id[1] - it.seq }
+  }
+
+  private itemAt(p: Pos): Item {
+    return this.blocks[p.b].items[p.i]
+  }
+
+  /** Raw position of the first character of the item after `p`'s item (or START). */
+  private nextItemPos(b: number, i: number): Pos {
+    if (b < 0) return this.blocks.length > 0 ? { b: 0, i: 0, o: 0 } : END
+    if (i + 1 < this.blocks[b].items.length) return { b, i: i + 1, o: 0 }
+    return b + 1 < this.blocks.length ? { b: b + 1, i: 0, o: 0 } : END
+  }
+
+  private itemAfter(p: Pos): Item | null {
+    const n = this.nextItemPos(p.b, p.i)
+    return n === END ? null : this.itemAt(n)
+  }
+
+  /** Id of the raw character right after position `p`, or null at the end. */
+  private idAfter(p: Pos): Id | null {
+    const it = this.itemAt(p)
+    if (p.o + 1 < it.len) return [it.agent, it.seq + p.o + 1]
+    const next = this.itemAfter(p)
+    return next ? [next.agent, next.seq] : null
+  }
+
+  /** Raw position of the visible character at index `n`. */
+  private visibleCharPos(n: number): Pos {
+    for (let b = 0; b < this.blocks.length; b++) {
+      const block = this.blocks[b]
+      if (n >= block.visible) {
+        n -= block.visible
+        continue
+      }
+      for (let i = 0; i < block.items.length; i++) {
+        const v = block.items[i].visibleLen
+        if (n < v) return { b, i, o: n }
+        n -= v
+      }
+    }
+    throw new RangeError('visible index out of range')
+  }
+
+  /** Number of visible characters before raw position `p`. */
+  private visibleBefore(p: Pos): number {
+    if (p === END) return this._length
+    let n = 0
+    for (let b = 0; b < p.b; b++) n += this.blocks[b].visible
+    const items = this.blocks[p.b].items
+    for (let i = 0; i < p.i; i++) n += items[i].visibleLen
+    if (p.o > 0 && !items[p.i].deleted) n += p.o
+    return n
+  }
+
+  private describe(it: Item, o = 0): string {
+    const text = it.content.slice(o, o + 12)
+    return `"${text}${it.len - o > 12 ? '…' : ''}" (${it.agent}:${it.seq + o})`
+  }
+
+  /**
+   * Place an insert op in the sequence.
+   *
+   * Start right after the left origin and scan towards the right origin. Every
+   * item in between was inserted concurrently with us (or after something that
+   * was). For each one, compare its origins with ours to decide whether we go
+   * before it, after it, or can't tell yet (`scanning`). See Gentle's
+   * reference-crdts for the derivation of this table.
+   */
+  private integrate(op: InsertOp, remote: boolean): Patch {
+    const trace = remote && this.tracer ? ([] as string[]) : null
+    const left = op.originLeft ? this.posOf(op.originLeft) : START
+    const right = op.originRight ? this.posOf(op.originRight) : END
+
+    // First raw character after the left origin.
+    let cur: Pos
+    if (left === START) cur = this.blocks.length > 0 ? { b: 0, i: 0, o: 0 } : END
+    else if (left.o + 1 < this.itemAt(left).len) cur = { b: left.b, i: left.i, o: left.o + 1 }
+    else cur = this.nextItemPos(left.b, left.i)
+
+    let dest = cur
+    let scanning = false
+    for (;;) {
+      if (!scanning) dest = cur
+      if (cur === END || cmp(cur, right) === 0) {
+        if (trace && trace.length > 0) trace.push(cur === END ? 'reached the end of the document' : 'reached our right origin')
+        break
+      }
+      const it = this.itemAt(cur)
+      const oleft =
+        cur.o > 0 ? { b: cur.b, i: cur.i, o: cur.o - 1 } : it.originLeft ? this.posOf(it.originLeft) : START
+      const oright = it.originRight ? this.posOf(it.originRight) : END
+      const c = cmp(oleft, left)
+      if (c < 0) {
+        trace?.push(`${this.describe(it, cur.o)} hangs off something further left, so we go before it`)
+        break
+      } else if (c === 0) {
+        const c2 = cmp(oright, right)
+        if (c2 < 0) {
+          trace?.push(
+            `${this.describe(it, cur.o)} shares our left origin but ends sooner on the right; keep looking`,
+          )
+          scanning = true
+        } else if (c2 === 0) {
+          if (op.agent < it.agent) {
+            trace?.push(
+              `${this.describe(it, cur.o)} has the same origins; tie broken by agent name (${op.agent} < ${it.agent}), we go first`,
+            )
+            break
+          }
+          trace?.push(
+            `${this.describe(it, cur.o)} has the same origins; tie broken by agent name (${it.agent} < ${op.agent}), it goes first`,
+          )
+          scanning = false
+        } else {
+          trace?.push(
+            `${this.describe(it, cur.o)} shares our left origin but reaches further right, so we go after it`,
+          )
+          scanning = false
+        }
+      } else {
+        trace?.push(`${this.describe(it, cur.o)} was inserted inside text that is after us; skip it`)
+      }
+      // The rest of this run hangs off its own previous character, which is to
+      // the right of our left origin, so the rules say "continue" for each one.
+      // Only the right origin can stop us inside the run.
+      if (right !== END && right.b === cur.b && right.i === cur.i && right.o > cur.o) {
+        if (!scanning) dest = right
+        break
+      }
+      cur = this.nextItemPos(cur.b, cur.i)
+    }
+
+    const pos = this.visibleBefore(dest)
+    this.insertAt(dest, op)
+    this._length += op.content.length
+    if (trace && this.tracer) {
+      if (trace.length === 0) trace.push('nothing concurrent between its origins: it goes straight in')
+      this.tracer({ op, steps: trace, pos })
+    }
+    return { type: 'insert', pos, text: op.content }
+  }
+
+  private insertAt(dest: Pos, op: InsertOp): void {
+    if (this.blocks.length === 0) this.blocks.push(new Block(0))
+    let b: number
+    let i: number
+    if (dest === END) {
+      b = this.blocks.length - 1
+      i = this.blocks[b].items.length
+    } else {
+      b = dest.b
+      i = dest.i
+      if (dest.o > 0) {
+        // Splitting can split the block too, so re-read where the new half landed.
+        const r = this.split(this.itemAt(dest), dest.o)
+        b = r.block.index
+        i = r.block.items.indexOf(r)
+      } else if (i === 0 && b > 0) {
+        // Prefer appending to the previous block so runs can keep growing.
+        b--
+        i = this.blocks[b].items.length
+      }
+    }
+    const block = this.blocks[b]
+
+    // Typing forward: extend the previous run instead of adding an item.
+    const prev = i > 0 ? block.items[i - 1] : null
+    if (
+      prev &&
+      !prev.deleted &&
+      prev.agent === op.agent &&
+      prev.seq + prev.len === op.seq &&
+      sameId(op.originLeft, [prev.agent, prev.seq + prev.len - 1]) &&
+      sameId(op.originRight, prev.originRight)
+    ) {
+      prev.content += op.content
+      block.visible += op.content.length
+      return
+    }
+
+    const item = new Item(op.agent, op.seq, op.content, op.originLeft, op.originRight, false, block)
+    block.items.splice(i, 0, item)
+    block.visible += item.len
+    let list = this.byAgent.get(op.agent)
+    if (!list) this.byAgent.set(op.agent, (list = []))
+    list.push(item) // newest seq for this agent, so it goes last
+    if (block.items.length > this.maxBlock) this.splitBlock(b)
+  }
+
+  /** Split `it` at offset `o`; returns the new right-hand item. */
+  private split(it: Item, o: number): Item {
+    const block = it.block
+    const right = new Item(
+      it.agent,
+      it.seq + o,
+      it.content.slice(o),
+      [it.agent, it.seq + o - 1],
+      it.originRight,
+      it.deleted,
+      block,
+    )
+    it.content = it.content.slice(0, o)
+    block.items.splice(block.items.indexOf(it) + 1, 0, right)
+    const list = this.byAgent.get(it.agent)!
+    let lo = 0
+    let hi = list.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      if (list[mid].seq <= it.seq) lo = mid
+      else hi = mid - 1
+    }
+    list.splice(lo + 1, 0, right)
+    if (block.items.length > this.maxBlock) this.splitBlock(block.index)
+    return right
+  }
+
+  private splitBlock(b: number): void {
+    const block = this.blocks[b]
+    const half = block.items.length >> 1
+    const fresh = new Block(b + 1)
+    fresh.items = block.items.splice(half)
+    for (const it of fresh.items) {
+      it.block = fresh
+      fresh.visible += it.visibleLen
+    }
+    block.visible -= fresh.visible
+    this.blocks.splice(b + 1, 0, fresh)
+    for (let k = b + 2; k < this.blocks.length; k++) this.blocks[k].index = k
+  }
+
+  private applyDelete(op: DeleteOp): Patch[] {
+    const patches: Patch[] = []
+    for (const span of op.targets as Span[]) {
+      let [agent, seq, n] = span
+      while (n > 0) {
+        let it = this.findItem(agent, seq)
+        const off = seq - it.seq
+        if (it.deleted) {
+          const skip = Math.min(n, it.len - off)
+          seq += skip
+          n -= skip
+          continue
+        }
+        if (off > 0) it = this.split(it, off)
+        if (n < it.len) this.split(it, n)
+        const take = it.len
+        const pos = this.visibleBefore({ b: it.block.index, i: it.block.items.indexOf(it), o: 0 })
+        it.deleted = true
+        it.block.visible -= take
+        this._length -= take
+        patches.push({ type: 'delete', pos, len: take })
+        seq += take
+        n -= take
+      }
+    }
+    return patches
+  }
+}
+
+export { fmtId }

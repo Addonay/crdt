@@ -1,0 +1,7 @@
+node_modules
+dist
+bench/data/*.json
+bench/data/*.json.gz
+!bench/data/.gitkeep
+*.log
+.DS_Store

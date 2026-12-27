@@ -1,0 +1,31 @@
+{
+  "name": "crdt-editor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A collaborative text editor built on a hand-written sequence CRDT.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "fuzz": "FUZZ_RUNS=5000 vitest run test/fuzz.test.ts",
+    "bench": "node --expose-gc --import tsx bench/bench.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2",
+    "yjs": "^13.6.33"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.5",
+    "codemirror": "^6.0.2"
+  }
+}
