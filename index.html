@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='8' cy='16' r='6' fill='%23e4572e'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%232e86de'/%3E%3Ccircle cx='24' cy='16' r='6' fill='%231b9e5a'/%3E%3C/svg%3E" />
     <title>crdt: three editors, one hand-written CRDT</title>
     <meta name="description" content="A collaborative text editor on a sequence CRDT written from scratch, with simulated peers, a network delay slider and a view of how conflicting edits merge." />
   </head>
@@ -47,7 +48,7 @@
       </section>
       <footer class="foot">
         Ordering rule: YATA-style left/right origins with the tie-break that makes it match FugueMax, so two people typing at the same spot never get interleaved.
-        Source and fuzz tests on GitHub.
+        <a href="https://github.com/Addonay/crdt">Source, fuzz tests and benchmark on GitHub</a>.
       </footer>
     </main>
     <div id="tip" hidden></div>

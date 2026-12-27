@@ -2,6 +2,8 @@
 
 A collaborative text editor built on a sequence CRDT written from scratch.
 
+**Live demo: [crdt-editor-xi.vercel.app](https://crdt-editor-xi.vercel.app)**
+
 Three editors sit side by side in one tab. Each one is a separate replica running in its own Web Worker, and they only talk through a pretend network that you control: slow it down, add jitter so packets overtake each other, or cut a peer off entirely. Then type in two places at once and watch the copies merge, character by character, into the same text.
 
 ![Three editors go offline, make conflicting edits at the same spot, reconnect and converge](docs/demo.gif)

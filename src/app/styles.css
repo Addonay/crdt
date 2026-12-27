@@ -455,3 +455,7 @@ button.primary {
   font-size: 13px;
   color: var(--muted);
 }
+
+.foot a {
+  color: inherit;
+}
